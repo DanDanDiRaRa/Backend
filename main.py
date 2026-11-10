@@ -57,6 +57,11 @@ OAUTH_DEMO_MODE = os.getenv("OAUTH_DEMO_MODE", "false").lower() == "true"
 DEV_RESET_TOKEN = os.getenv("DEV_RESET_TOKEN", "")  # 개발용 미션 초기화 API 전용 토큰 (비어 있으면 API 비활성)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10MB
 
+# 심사용 프리패스 계정 설정 (장소 인증 제한 무시 및 전 장소 자동 인증)
+JUDGE_ACCOUNT_ID = os.getenv("JUDGE_ACCOUNT_ID", "judge")
+JUDGE_PASSWORD = os.getenv("JUDGE_PASSWORD", "judge1234")
+JUDGE_NICKNAME = os.getenv("JUDGE_NICKNAME", "심사위원")
+
 if IS_PRODUCTION:
     _config_errors = []
     if not os.getenv("JWT_SECRET_KEY"):
@@ -99,8 +104,6 @@ class UTCDateTime(TypeDecorator):
 
     def process_result_value(self, value, dialect):
         return value.replace(tzinfo=timezone.utc) if value is not None else None
-
-
 
 
 # ==========================================
@@ -279,7 +282,7 @@ class SignupRequest(BaseModel):
     account_id: str = Field(..., min_length=4, max_length=50, description="로그인 계정 ID")
     password: str = Field(..., min_length=6, max_length=72, description="비밀번호")
     password_confirm: str = Field(..., min_length=6, max_length=72, description="비밀번호 확인 (S02)")
-    nickname: Optional[str] = Field(None, max_length=50, description="닉네임 (미입력 시 계정 ID 기반 자동 생성)")
+    nickname: str = Field(..., min_length=2, max_length=50, description="닉네임 (필수 입력)")
 
 
 class LoginRequest(BaseModel):
@@ -290,7 +293,7 @@ class LoginRequest(BaseModel):
 class OAuthLoginRequest(BaseModel):
     provider: AuthProvider = Field(..., description="KAKAO 또는 APPLE (단디플로우 반영)")
     oauth_token: str = Field(..., description="소셜 인증 토큰 또는 고유 식별자")
-    nickname: Optional[str] = Field(None, max_length=50, description="최초 가입 시 설정할 닉네임")
+    nickname: str = Field(..., min_length=2, max_length=50, description="설정할 닉네임 (필수 입력)")
 
 
 class TokenResponse(BaseModel):
@@ -419,7 +422,7 @@ class RewardResponse(BaseModel):
 
 
 class ProfileUpdateRequest(BaseModel):
-    nickname: Optional[str] = Field(None, min_length=2, max_length=50)
+    nickname: str = Field(..., min_length=2, max_length=50, description="변경할 닉네임 (필수 입력)")
     extra_info: Optional[str] = Field(None, max_length=255)
 
 
@@ -439,6 +442,11 @@ def create_access_token(data: dict):
     expire = utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire, "jti": uuid.uuid4().hex})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def is_judge_user(user: User) -> bool:
+    """심사용 프리패스 계정인지 확인합니다."""
+    return bool(JUDGE_ACCOUNT_ID and user.account_id == JUDGE_ACCOUNT_ID)
 
 
 security = HTTPBearer(auto_error=False)  # 토큰 누락도 명세대로 401 처리
@@ -527,6 +535,9 @@ def _resolve_image_for_vision(image_url: str) -> Optional[str]:
 
 
 def has_verified_visit(db: Session, user_id: int, place_id: int) -> bool:
+    user = db.query(User).filter(User.id == user_id).first()
+    if user and is_judge_user(user):
+        return True
     return db.query(PlaceVisit).filter(
         PlaceVisit.user_id == user_id,
         PlaceVisit.place_id == place_id,
@@ -879,6 +890,45 @@ def sync_places(db: Session, seeds: List[PlaceSeed]) -> None:
         print(f"[장소 동기화 경고] 파일에 없지만 DB에 남아 있는 장소: {sorted(removed)}")
 
 
+def seed_judge_account(db: Session) -> None:
+    """
+    심사용 프리패스 계정을 생성하고, 등록된 모든 장소에 대해 방문 인증(SUCCESS) 기록을 자동 부여합니다.
+    """
+    if not JUDGE_ACCOUNT_ID or not JUDGE_PASSWORD:
+        return
+
+    judge = db.query(User).filter(User.account_id == JUDGE_ACCOUNT_ID).first()
+    if not judge:
+        judge = User(
+            account_id=JUDGE_ACCOUNT_ID,
+            password_hash=get_password_hash(JUDGE_PASSWORD),
+            nickname=JUDGE_NICKNAME,
+            provider=AuthProvider.LOCAL.value,
+            extra_info="장소 인증 제한이 해제된 심사용 프리패스 계정입니다."
+        )
+        db.add(judge)
+        db.flush()
+
+    places = db.query(Place).all()
+    for place in places:
+        already_visited = db.query(PlaceVisit).filter(
+            PlaceVisit.user_id == judge.id,
+            PlaceVisit.place_id == place.id,
+            PlaceVisit.status == VerifyStatus.SUCCESS.value
+        ).first()
+        if not already_visited:
+            db.add(
+                PlaceVisit(
+                    user_id=judge.id,
+                    place_id=place.id,
+                    verify_method=VisitVerifyMethod.GPS.value,
+                    status=VerifyStatus.SUCCESS.value,
+                    reason="심사용 프리패스 계정 기본 방문 인증 완료"
+                )
+            )
+    db.flush()
+
+
 PLACES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "places.json")
 
 
@@ -888,6 +938,7 @@ def seed_initial_data():
     db = SessionLocal()
     try:
         sync_places(db, seeds)
+        seed_judge_account(db)
         db.commit()
     finally:
         db.close()
@@ -902,7 +953,7 @@ def seed_initial_data():
 # ------------------------------------------
 @app.post("/api/v1/auth/signup", response_model=TokenResponse, status_code=status.HTTP_201_CREATED, tags=["1. 인증/계정 (S01-S02, S20)"])
 def signup(req: SignupRequest, db: Session = Depends(get_db)):
-    """[1.1.1 회원가입 / S02] 계정·비밀번호·비밀번호 확인 검증 후 신규 계정을 생성합니다."""
+    """[1.1.1 회원가입 / S02] 계정·비밀번호·비밀번호 확인·닉네임 검증 후 신규 계정을 생성합니다."""
     if req.password != req.password_confirm:
         raise HTTPException(status_code=400, detail="비밀번호와 비밀번호 확인 입력값이 일치하지 않습니다.")
     if req.account_id.lower().startswith(("kakao_", "apple_")):
@@ -910,7 +961,10 @@ def signup(req: SignupRequest, db: Session = Depends(get_db)):
     if db.query(User).filter(User.account_id == req.account_id).first():
         raise HTTPException(status_code=409, detail="이미 사용 중인 계정입니다.")
 
-    nickname = req.nickname if req.nickname else f"기억탐색자_{req.account_id[:6]}"
+    nickname = req.nickname.strip()
+    if len(nickname) < 2:
+        raise HTTPException(status_code=400, detail="닉네임은 공백을 제외하고 2자 이상 입력해 주세요.")
+
     user = User(
         account_id=req.account_id,
         password_hash=get_password_hash(req.password),
@@ -964,12 +1018,15 @@ def resolve_social_account_id(provider: AuthProvider, oauth_token: str) -> str:
 
 @app.post("/api/v1/auth/oauth", response_model=TokenResponse, tags=["1. 인증/계정 (S01-S02, S20)"])
 def oauth_login(req: OAuthLoginRequest, db: Session = Depends(get_db)):
-    """[단디플로우 간편 로그인/회원가입] 카카오·애플 소셜 토큰으로 로그인하거나 신규 가입 및 닉네임을 설정합니다."""
+    """[단디플로우 간편 로그인/회원가입] 카카오·애플 소셜 토큰으로 로그인하거나 신규 가입 및 필수 닉네임을 설정합니다."""
+    nickname = req.nickname.strip()
+    if len(nickname) < 2:
+        raise HTTPException(status_code=400, detail="닉네임은 공백을 제외하고 2자 이상 입력해 주세요.")
+
     social_account_id = resolve_social_account_id(req.provider, req.oauth_token)
     user = db.query(User).filter(User.account_id == social_account_id).first()
 
     if not user:
-        nickname = req.nickname if req.nickname else f"{req.provider.value}_탐색자"
         user = User(
             account_id=social_account_id,
             password_hash=None,
@@ -1058,11 +1115,7 @@ def get_place_detail(
     if not place:
         raise HTTPException(status_code=404, detail="선택한 장소를 찾을 수 없습니다.")
 
-    visited = db.query(PlaceVisit).filter(
-        PlaceVisit.user_id == current_user.id,
-        PlaceVisit.place_id == place_id,
-        PlaceVisit.status == VerifyStatus.SUCCESS.value
-    ).first() is not None
+    visited = has_verified_visit(db, current_user.id, place_id)
 
     return PlaceDetailResponse(
         id=place.id,
@@ -1092,7 +1145,7 @@ def verify_place_visit(
     """
     [3.1.1~3.1.3 장소 방문 인증 요청 및 결과 확인 / S06, S07]
     GPS(반경 300m 이내)와 사진 인증 방식을 수용하며 성공·실패·오류 사유를 명확히 구분해 저장 및 반환합니다.
-    사진 인증은 같은 장소에서 GPS 인증에 실패한 기록이 있을 때만 진행합니다.
+    심사용 프리패스 계정(judge)은 위치 좌표나 거리와 무관하게 즉시 방문 인증이 승인됩니다.
     """
     place = db.query(Place).filter(Place.id == place_id).first()
     if not place:
@@ -1101,7 +1154,10 @@ def verify_place_visit(
     verify_status = VerifyStatus.FAILED
     reason = None
 
-    if req.verify_method == VisitVerifyMethod.GPS:
+    if is_judge_user(current_user):
+        verify_status = VerifyStatus.SUCCESS
+        reason = "심사용 프리패스 계정: 위치·거리 제한 없이 방문 인증이 승인되었습니다."
+    elif req.verify_method == VisitVerifyMethod.GPS:
         if req.latitude is None or req.longitude is None:
             verify_status = VerifyStatus.ERROR
             reason = "위치 권한이 꺼져 있거나 현재 위치 좌표를 확인할 수 없습니다."
@@ -1159,12 +1215,7 @@ def get_historical_photos(
     if not place:
         raise HTTPException(status_code=404, detail="장소를 찾을 수 없습니다.")
 
-    verified_visit = db.query(PlaceVisit).filter(
-        PlaceVisit.user_id == current_user.id,
-        PlaceVisit.place_id == place_id,
-        PlaceVisit.status == VerifyStatus.SUCCESS.value
-    ).first()
-    if not verified_visit:
+    if not has_verified_visit(db, current_user.id, place_id):
         raise HTTPException(
             status_code=403,
             detail="장소 방문 인증을 완료한 후에만 과거 사진을 열람할 수 있습니다."
@@ -1208,12 +1259,7 @@ def generate_or_get_place_mission(
     if not place:
         raise HTTPException(status_code=404, detail="장소를 찾을 수 없습니다.")
 
-    verified_visit = db.query(PlaceVisit).filter(
-        PlaceVisit.user_id == current_user.id,
-        PlaceVisit.place_id == place_id,
-        PlaceVisit.status == VerifyStatus.SUCCESS.value
-    ).first()
-    if not verified_visit:
+    if not has_verified_visit(db, current_user.id, place_id):
         raise HTTPException(status_code=403, detail="장소 방문 인증 후 미션을 발급받을 수 있습니다.")
 
     mission = db.query(Mission).filter(Mission.place_id == place_id).first()
@@ -1664,9 +1710,12 @@ def update_my_profile(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """[7.3.2 회원정보 수정 / S19] 수정 가능 항목(닉네임, 추가 정보)만 안전하게 편집하여 저장합니다."""
-    if req.nickname is not None:
-        current_user.nickname = req.nickname.strip()
+    """[7.3.2 회원정보 수정 / S19] 수정 가능 항목(필수 닉네임, 추가 정보)을 안전하게 편집하여 저장합니다."""
+    nickname = req.nickname.strip()
+    if len(nickname) < 2:
+        raise HTTPException(status_code=400, detail="닉네임은 공백을 제외하고 2자 이상 입력해 주세요.")
+
+    current_user.nickname = nickname
     if req.extra_info is not None:
         current_user.extra_info = req.extra_info.strip()
 
